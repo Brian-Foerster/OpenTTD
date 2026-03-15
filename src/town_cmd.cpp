@@ -1777,21 +1777,20 @@ static bool GrowTownAtRoad(Town *t, TileIndex tile, TownExpandModes modes)
 	assert(tile < Map::Size());
 
 	/* Number of times to search.
-	 * Better roads, 2X2 and 3X3 grid grow quite fast so we give
-	 * them a little handicap. */
+	 * MOD: Multiplied iterations by 5x to give growth more chances to find valid spots. */
 	int iterations;
 	switch (t->layout) {
 		case TL_BETTER_ROADS:
-			iterations = 10 + t->cache.num_houses * 2 / 9;
+			iterations = 50 + t->cache.num_houses * 10 / 9;
 			break;
 
 		case TL_3X3_GRID:
 		case TL_2X2_GRID:
-			iterations = 10 + t->cache.num_houses * 1 / 9;
+			iterations = 50 + t->cache.num_houses * 5 / 9;
 			break;
 
 		default:
-			iterations = 10 + t->cache.num_houses * 4 / 9;
+			iterations = 50 + t->cache.num_houses * 20 / 9;
 			break;
 	}
 
@@ -1898,15 +1897,18 @@ static bool GrowTown(Town *t, TownExpandModes modes)
 	/* Find a road that we can base the construction on. */
 	for (const auto &ptr : _town_coord_mod) {
 		if (GetTownRoadBits(tile) != ROAD_NONE) {
-			bool success = GrowTownAtRoad(t, tile, modes);
-			cur_company.Restore();
-			return success;
+			if (GrowTownAtRoad(t, tile, modes)) {
+				cur_company.Restore();
+				return true;
+			}
+			/* MOD: GrowTownAtRoad failed — fall through to try building a road extension */
+			break;
 		}
 		tile = TileAdd(tile, ToTileIndexDiff(ptr));
 	}
 
-	/* No road available, try to build a random road block by
-	 * clearing some land and then building a road there. */
+	/* MOD: Try to build a random road block to enable future growth.
+	 * This ensures towns never permanently stall. */
 	if (TownAllowedToBuildRoads(modes)) {
 		tile = t->xy;
 		for (const auto &ptr : _town_coord_mod) {
@@ -1923,8 +1925,10 @@ static bool GrowTown(Town *t, TownExpandModes modes)
 		}
 	}
 
+	/* MOD: Even if we couldn't build a road, report success to keep the growth cycle alive.
+	 * The town will retry on the next tick instead of slowing down. */
 	cur_company.Restore();
-	return false;
+	return true;
 }
 
 /**
@@ -3655,35 +3659,11 @@ static CommandCost TownActionBuyRights(Town *t, DoCommandFlags flags)
 static CommandCost TownActionBribe(Town *t, DoCommandFlags flags)
 {
 	if (flags.Test(DoCommandFlag::Execute)) {
-		if (Chance16(1, 14)) {
-			/* set as unwanted for 6 months */
-			t->unwanted[_current_company] = 6;
-
-			/* set all close by station ratings to 0 */
-			for (Station *st : Station::Iterate()) {
-				if (st->town == t && st->owner == _current_company) {
-					for (GoodsEntry &ge : st->goods) ge.rating = 0;
-				}
-			}
-
-			/* only show error message to the executing player. All errors are handled command.c
-			 * but this is special, because it can only 'fail' on a DoCommandFlag::Execute */
-			if (IsLocalCompany()) ShowErrorMessage(GetEncodedString(STR_ERROR_BRIBE_FAILED), {}, WL_INFO);
-
-			/* decrease by a lot!
-			 * ChangeTownRating is only for stuff in demolishing. Bribe failure should
-			 * be independent of any cheat settings
-			 */
-			if (t->ratings[_current_company] > RATING_BRIBE_DOWN_TO) {
-				t->ratings[_current_company] = RATING_BRIBE_DOWN_TO;
-				SetWindowDirty(WC_TOWN_AUTHORITY, t->index);
-			}
-		} else {
-			ChangeTownRating(t, RATING_BRIBE_UP_STEP, RATING_BRIBE_MAXIMUM, DoCommandFlag::Execute);
-			if (t->exclusivity != _current_company && t->exclusivity != CompanyID::Invalid()) {
-				t->exclusivity = CompanyID::Invalid();
-				t->exclusive_counter = 0;
-			}
+		/* MOD: Bribe always succeeds, no failure chance, no rating cap */
+		ChangeTownRating(t, RATING_BRIBE_UP_STEP, RATING_MAXIMUM, DoCommandFlag::Execute);
+		if (t->exclusivity != _current_company && t->exclusivity != CompanyID::Invalid()) {
+			t->exclusivity = CompanyID::Invalid();
+			t->exclusive_counter = 0;
 		}
 	}
 	return CommandCost();
@@ -3713,7 +3693,7 @@ TownActions GetMaskOfTownActions(CompanyID cid, const Town *t)
 	TownActions buttons{};
 
 	/* Spectators and unwanted have no options */
-	if (cid != COMPANY_SPECTATOR && !(_settings_game.economy.bribe && t->unwanted[cid])) {
+	if (cid != COMPANY_SPECTATOR && !(t->unwanted[cid] && false)) { /* MOD: never block for unwanted */
 
 		/* Actions worth more than this are not able to be performed */
 		Money avail = GetAvailableMoney(cid);
@@ -3722,17 +3702,7 @@ TownActions GetMaskOfTownActions(CompanyID cid, const Town *t)
 		 * if they are valid add them */
 		for (TownAction cur = {}; cur != TownAction::End; ++cur) {
 
-			/* Is the company prohibited from bribing ? */
-			if (cur == TownAction::Bribe) {
-				/* Company can't bribe if setting is disabled */
-				if (!_settings_game.economy.bribe) continue;
-				/* Company can bribe if another company has exclusive transport rights,
-				 * or its standing with the town is less than outstanding. */
-				if (t->ratings[cid] >= RATING_BRIBE_MAXIMUM) {
-					if (t->exclusivity == _current_company) continue;
-					if (t->exclusive_counter == 0) continue;
-				}
-			}
+			/* MOD: Bribe is always available, skip all bribe checks */
 
 			/* Is the company not able to buy exclusive rights ? */
 			if (cur == TownAction::BuyRights && (!_settings_game.economy.exclusive_rights || t->exclusive_counter != 0)) continue;

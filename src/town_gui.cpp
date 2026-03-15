@@ -102,7 +102,7 @@ private:
 		if (!_settings_game.economy.fund_roads) enabled.Reset(TownAction::RoadRebuild);
 		if (!_settings_game.economy.fund_buildings) enabled.Reset(TownAction::FundBuildings);
 		if (!_settings_game.economy.exclusive_rights) enabled.Reset(TownAction::BuyRights);
-		if (!_settings_game.economy.bribe) enabled.Reset(TownAction::Bribe);
+		/* MOD: Bribe always available regardless of setting */
 
 		return enabled;
 	}
