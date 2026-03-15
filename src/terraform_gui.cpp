@@ -134,7 +134,23 @@ bool GUIPlaceProcDragXY(ViewportDragDropSelectionProcess proc, TileIndex start_t
 			Command<Commands::LevelLand>::Post(STR_ERROR_CAN_T_RAISE_LAND_HERE, CcTerraform, end_tile, start_tile, _ctrl_pressed, LM_RAISE);
 			break;
 		case DDSP_LOWER_AND_LEVEL_AREA:
-			Command<Commands::LevelLand>::Post(STR_ERROR_CAN_T_LOWER_LAND_HERE, CcTerraform, end_tile, start_tile, _ctrl_pressed, LM_LOWER);
+			/* MOD: When Ctrl is held, cascade-lower a large area around the clicked tile.
+			 * This lowers all tiles in a 65x65 area to (start_height - 1), effectively
+			 * cascading the lowering outward to flatten surrounding terrain. */
+			if (_ctrl_pressed) {
+				const int CASCADE_RADIUS = 32;
+				uint sx = TileX(start_tile);
+				uint sy = TileY(start_tile);
+				uint x1 = (sx > CASCADE_RADIUS) ? sx - CASCADE_RADIUS : 1;
+				uint y1 = (sy > CASCADE_RADIUS) ? sy - CASCADE_RADIUS : 1;
+				uint x2 = std::min<uint>(sx + CASCADE_RADIUS, Map::MaxX() - 1);
+				uint y2 = std::min<uint>(sy + CASCADE_RADIUS, Map::MaxY() - 1);
+				TileIndex cascade_start = TileXY(x1, y1);
+				TileIndex cascade_end = TileXY(x2, y2);
+				Command<Commands::LevelLand>::Post(STR_ERROR_CAN_T_LOWER_LAND_HERE, CcTerraform, cascade_end, start_tile, false, LM_LOWER);
+			} else {
+				Command<Commands::LevelLand>::Post(STR_ERROR_CAN_T_LOWER_LAND_HERE, CcTerraform, end_tile, start_tile, _ctrl_pressed, LM_LOWER);
+			}
 			break;
 		case DDSP_LEVEL_AREA:
 			Command<Commands::LevelLand>::Post(STR_ERROR_CAN_T_LEVEL_LAND_HERE, CcTerraform, end_tile, start_tile, _ctrl_pressed, LM_LEVEL);
