@@ -34,6 +34,20 @@
 #include "zoom_func.h"
 #include "station_cmd.h"
 
+/* MOD: Feeder bus hotkey includes */
+#include "depot_base.h"
+#include "engine_base.h"
+#include "engine_func.h"
+#include "vehicle_base.h"
+#include "road_map.h"
+#include "vehicle_cmd.h"
+#include "order_cmd.h"
+#include "order_base.h"
+#include "order_type.h"
+#include "cargo_type.h"
+#include "hotkeys.h"
+#include "error.h"
+
 #include "widgets/station_widget.h"
 #include "widgets/misc_widget.h"
 
@@ -1228,6 +1242,37 @@ bool CargoSorter::SortStation(StationID st1, StationID st2) const
 	}
 }
 
+/* MOD: Feeder bus service - static state for passing data to the build callback */
+static StationID _feeder_bus_station = StationID::Invalid();
+static StationID _feeder_train_station = StationID::Invalid();
+
+/** MOD: Callback after a feeder bus has been purchased. Sets up orders and starts the vehicle. */
+void CcFeederBusBuilt(Commands, const CommandCost &result, VehicleID new_veh_id, uint, uint16_t, CargoArray)
+{
+	if (result.Failed()) return;
+
+	const Vehicle *v = Vehicle::Get(new_veh_id);
+
+	/* Order 1: Go to bus station, full load passengers */
+	Order order_bus;
+	order_bus.MakeGoToStation(_feeder_bus_station);
+	order_bus.SetLoadType(OrderLoadType::FullLoadAny);
+	order_bus.SetUnloadType(OrderUnloadType::UnloadIfPossible);
+
+	/* Order 2: Go to train station, transfer and leave empty */
+	Order order_train;
+	order_train.MakeGoToStation(_feeder_train_station);
+	order_train.SetLoadType(OrderLoadType::NoLoad);
+	order_train.SetUnloadType(OrderUnloadType::Transfer);
+
+	/* Insert orders */
+	Command<Commands::InsertOrder>::Post(STR_ERROR_CAN_T_INSERT_NEW_ORDER, v->tile, new_veh_id, 0, order_bus);
+	Command<Commands::InsertOrder>::Post(STR_ERROR_CAN_T_INSERT_NEW_ORDER, v->tile, new_veh_id, 1, order_train);
+
+	/* Start the vehicle */
+	Command<Commands::StartStopVehicle>::Post(STR_ERROR_CAN_T_STOP_START_ROAD_VEHICLE, v->tile, new_veh_id, false);
+}
+
 /**
  * The StationView window
  */
@@ -2172,13 +2217,108 @@ struct StationViewWindow : public Window {
 			}
 		}
 	}
+
+	/* MOD: Feeder bus service hotkey support */
+	enum StationViewHotkeys {
+		SVH_FEEDER_BUS = 0,
+	};
+
+	EventState OnHotkey(int hotkey) override
+	{
+		switch (hotkey) {
+			case SVH_FEEDER_BUS:
+				this->CreateFeederBusService();
+				return ES_HANDLED;
+			default:
+				return ES_NOT_HANDLED;
+		}
+	}
+
+	/** MOD: Create a feeder bus service from this bus station to the nearest train station. */
+	void CreateFeederBusService()
+	{
+		const Station *bus_station = Station::GetIfValid(StationID{static_cast<uint16_t>(this->window_number)});
+		if (bus_station == nullptr) return;
+
+		/* 1. Verify this station has a bus stop */
+		if (!bus_station->facilities.Test(StationFacility::BusStop)) {
+			ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_DO_THIS), {}, WL_INFO);
+			return;
+		}
+
+		/* 2. Find nearest train station that accepts passengers */
+		CargoType passengers = GetCargoTypeByLabel(CT_PASSENGERS);
+		StationID target_id = StationID::Invalid();
+		uint best_distance = UINT_MAX;
+		for (const Station *st : Station::Iterate()) {
+			if (st->index == bus_station->index) continue;
+			if (!st->facilities.Test(StationFacility::Train)) continue;
+			if (st->owner != _local_company) continue;
+			if (!st->goods[passengers].status.Test(GoodsEntry::State::Acceptance)) continue;
+			uint dist = DistanceManhattan(bus_station->xy, st->xy);
+			if (dist < best_distance) {
+				best_distance = dist;
+				target_id = st->index;
+			}
+		}
+		if (target_id == StationID::Invalid()) {
+			ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_DO_THIS), {}, WL_INFO);
+			return;
+		}
+
+		/* 3. Find nearest road depot */
+		TileIndex depot_tile = INVALID_TILE;
+		uint best_depot_dist = UINT_MAX;
+		for (const Depot *d : Depot::Iterate()) {
+			if (!IsRoadDepotTile(d->xy)) continue;
+			if (GetTileOwner(d->xy) != _local_company) continue;
+			uint dist = DistanceManhattan(bus_station->xy, d->xy);
+			if (dist < best_depot_dist) {
+				best_depot_dist = dist;
+				depot_tile = d->xy;
+			}
+		}
+		if (depot_tile == INVALID_TILE) {
+			ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_DO_THIS), {}, WL_INFO);
+			return;
+		}
+
+		/* 4. Find a bus engine that carries passengers (not a tram) */
+		EngineID bus_engine = EngineID::Invalid();
+		for (const Engine *e : Engine::IterateType(VEH_ROAD)) {
+			if (!IsEngineBuildable(e->index, VEH_ROAD, _local_company)) continue;
+			if (e->GetDefaultCargoType() != passengers) continue;
+			if (RoadVehInfo(e->index)->roadtype == ROADTYPE_ROAD) {
+				bus_engine = e->index;
+				break;
+			}
+		}
+		if (bus_engine == EngineID::Invalid()) {
+			ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_DO_THIS), {}, WL_INFO);
+			return;
+		}
+
+		/* 5. Store state for the callback and purchase the bus */
+		_feeder_bus_station = bus_station->index;
+		_feeder_train_station = target_id;
+		Command<Commands::BuildVehicle>::Post(
+			STR_ERROR_CAN_T_BUY_ROAD_VEHICLE,
+			CcFeederBusBuilt,
+			depot_tile, bus_engine, true, passengers, INVALID_CLIENT_ID
+		);
+	}
+
+	static inline HotkeyList hotkeys{"stationview", {
+		Hotkey('F', "feeder_bus", SVH_FEEDER_BUS),
+	}};
 };
 
 static WindowDesc _station_view_desc(
 	WDP_AUTO, "view_station", 249, 117,
 	WC_STATION_VIEW, WC_NONE,
 	{},
-	_nested_station_view_widgets
+	_nested_station_view_widgets,
+	&StationViewWindow::hotkeys
 );
 
 /**
